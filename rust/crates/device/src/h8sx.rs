@@ -22,10 +22,17 @@
 //! ```
 //!
 //! a sum of per chunk two's complement negations, which is not the byte sum
-//! a Renesas User MAT sum check is documented to return. Rather than guess,
-//! [`flash`] computes both candidates and hands back what the device
-//! reported alongside them, so the first person with an FT-70D learns which
-//! is right from one run instead of from a failed flash.
+//! a Renesas User MAT sum check is documented to return.
+//!
+//! The first flash of a real FT-70D settled it, and it was neither candidate
+//! as first written: the device returns the plain byte sum of the **whole**
+//! user MAT, 1 MiB, including the part this tool did not write, which the
+//! boot ROM erased to `0xff` before programming. A 460 KiB image answered
+//! `0x0b17c7b2`, which is the byte sum of what was sent (`0x025097b2`) plus
+//! `0xff` for each of the `0x8d000` erased bytes after it, and also the byte
+//! sum of the same firmware as a full 1 MiB file. [`flash`] still reports
+//! the other two sums, so a device that behaves differently is legible
+//! rather than a bare failure.
 //!
 //! # Where this departs from the C++
 //!
@@ -58,6 +65,11 @@ const PROG_UNIT_INQUIRY: u8 = 0x27;
 const BITRATE_CONFIRM: u8 = 0x06;
 /// Move to the programming and erasing state
 const BEGIN_PROGRAMMING: u8 = 0x40;
+/// Size of the user MAT the sum check covers. The FT-70D's MCU has 1 MiB of
+/// flash, its firmware files are 1 MiB, and the sum it reports after a
+/// shorter write is the sum over the full 1 MiB with the rest erased.
+pub const USER_MAT_LEN: usize = 0x10_0000;
+
 /// Program the user MAT rather than anything else
 const USER_MAT_SELECT: u8 = 0x43;
 /// Send a block of data
@@ -99,8 +111,8 @@ impl std::fmt::Display for DeviceId {
 
 /// The result of the sum check the device performs after programming.
 ///
-/// Both candidate expectations are reported because it is not settled which
-/// one the device means. See the module documentation.
+/// The device means [`SumCheck::mat_sum`], measured on a real radio; the
+/// other two are kept for reporting. See the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SumCheck {
     /// What the device said
@@ -108,30 +120,45 @@ pub struct SumCheck {
     /// Sum of the per block negated checksums, which is what the vendor
     /// lineage compares against
     pub block_sum: u32,
-    /// Plain sum of every byte written, padding included, which is what a
-    /// Renesas user MAT sum check is documented to return
+    /// Plain sum of every byte written, padding included
     pub byte_sum: u32,
+    /// Plain sum over the whole user MAT: what was written, and `0xff` for
+    /// every byte after it up to [`USER_MAT_LEN`]. This is what an FT-70D
+    /// reports
+    pub mat_sum: u32,
 }
 
 impl SumCheck {
-    /// Does the device agree with either candidate
+    /// Does the device agree that the user MAT holds what was written
     pub fn agrees(&self) -> bool {
-        self.reported == self.block_sum || self.reported == self.byte_sum
+        self.reported == self.mat_sum
     }
 
-    /// Which candidate the device agreed with, for reporting
+    /// What the device's answer means, for reporting
     pub fn explain(&self) -> String {
-        if self.reported == self.byte_sum && self.reported == self.block_sum {
-            "both candidate sums agree, which says nothing about which is meant".to_owned()
+        if self.agrees() {
+            format!(
+                "the device reported {:#010x}, the byte sum of the whole user MAT \
+                 as written",
+                self.reported
+            )
         } else if self.reported == self.byte_sum {
-            "the device means a plain byte sum".to_owned()
+            format!(
+                "the device reported {:#010x}, the byte sum of only what was sent, \
+                 not of the whole user MAT ({:#010x})",
+                self.reported, self.mat_sum
+            )
         } else if self.reported == self.block_sum {
-            "the device means the sum of block checksums".to_owned()
+            format!(
+                "the device reported {:#010x}, the sum of block checksums, not the \
+                 byte sum of the whole user MAT ({:#010x})",
+                self.reported, self.mat_sum
+            )
         } else {
             format!(
-                "the device reported {:#010x}, which matches neither a byte sum \
-                 ({:#010x}) nor a sum of block checksums ({:#010x})",
-                self.reported, self.byte_sum, self.block_sum
+                "the device reported {:#010x}, which is not the byte sum of the whole \
+                 user MAT ({:#010x}): the flash does not hold what was written",
+                self.reported, self.mat_sum
             )
         }
     }
@@ -213,12 +240,19 @@ pub fn identify<S: ByteStream>(stream: &mut S) -> Result<DeviceId> {
 /// Write firmware to the device.
 ///
 /// The image is sent in 1024 byte blocks from address zero, with a short
-/// final block padded with `0xff`.
+/// final block padded with `0xff`. It may not be longer than the user MAT.
 pub fn flash<S: ByteStream>(
     stream: &mut S,
     data: &[u8],
     mut progress: impl FnMut(Progress),
 ) -> Result<SumCheck> {
+    if data.len() > USER_MAT_LEN {
+        return Err(Error::Port(format!(
+            "the image is {} bytes, longer than the {USER_MAT_LEN} byte user MAT",
+            data.len()
+        )));
+    }
+
     let device = identify(stream)?;
 
     // select the device, echoing the code it gave us
@@ -253,6 +287,7 @@ pub fn flash<S: ByteStream>(
 
     let mut block_sum: u32 = 0;
     let mut byte_sum: u32 = 0;
+    let mut written = 0usize;
     let mut sent = 0usize;
 
     progress(Progress {
@@ -283,6 +318,7 @@ pub fn flash<S: ByteStream>(
             .iter()
             .fold(byte_sum, |acc, b| acc.wrapping_add(u32::from(*b)));
 
+        written += BLOCK;
         sent += chunk.len();
         progress(Progress {
             sent,
@@ -326,10 +362,16 @@ pub fn flash<S: ByteStream>(
         reply.get(5).copied().unwrap_or(0),
     ]);
 
+    // the boot ROM erases the whole user MAT before programming, and sums
+    // all of it, so every byte after the last block counts as 0xff
+    let erased = USER_MAT_LEN.saturating_sub(written) as u32;
+    let mat_sum = byte_sum.wrapping_add(erased.wrapping_mul(0xff));
+
     Ok(SumCheck {
         reported,
         block_sum,
         byte_sum,
+        mat_sum,
     })
 }
 
@@ -417,7 +459,7 @@ mod tests {
                 written: Vec::new(),
                 addresses: Vec::new(),
                 finished: false,
-                report: |d| d.byte_sum(),
+                report: |d| d.mat_sum(),
                 refuse_block: None,
                 corrupt_sum_frame: false,
                 blocks: 0,
@@ -429,6 +471,13 @@ mod tests {
             self.written
                 .iter()
                 .fold(0u32, |acc, b| acc.wrapping_add(u32::from(*b)))
+        }
+
+        /// The sum a real FT-70D reports: the whole user MAT, unwritten
+        /// bytes as erased
+        fn mat_sum(&self) -> u32 {
+            let erased = (USER_MAT_LEN - self.written.len()) as u32;
+            self.byte_sum().wrapping_add(erased.wrapping_mul(0xff))
         }
 
         fn block_sum(&self) -> u32 {
@@ -631,42 +680,89 @@ mod tests {
         );
     }
 
-    /// The point of reporting both candidates: whichever the device means,
-    /// the answer is legible rather than a bare failure
+    /// The device sums the whole user MAT; the other two sums are only
+    /// reported, and a device that answers with one of them is not a pass
     #[test]
-    fn both_candidate_sums_are_reported() {
+    fn only_the_whole_user_mat_sum_agrees() {
         let data = body(3000);
+
+        let mut device = Device::new();
+        let sum = flash(&mut device, &data, |_| {}).expect("flashes");
+        assert!(sum.agrees());
+        assert!(
+            sum.explain().contains("whole user MAT as written"),
+            "{}",
+            sum.explain()
+        );
 
         let mut device = Device::new();
         device.report = |d| d.byte_sum();
         let sum = flash(&mut device, &data, |_| {}).expect("flashes");
-        assert!(sum.agrees());
-        assert_eq!(sum.explain(), "the device means a plain byte sum");
+        assert!(
+            !sum.agrees(),
+            "the sum of what was sent alone is not the device's"
+        );
+        assert!(
+            sum.explain().contains("only what was sent"),
+            "{}",
+            sum.explain()
+        );
 
         let mut device = Device::new();
         device.report = |d| d.block_sum();
         let sum = flash(&mut device, &data, |_| {}).expect("flashes");
-        assert!(sum.agrees());
-        assert_eq!(sum.explain(), "the device means the sum of block checksums");
+        assert!(!sum.agrees());
+        assert!(
+            sum.explain().contains("block checksums"),
+            "{}",
+            sum.explain()
+        );
 
         let mut device = Device::new();
         device.report = |_| 0xdead_beef;
         let sum = flash(&mut device, &data, |_| {}).expect("flashes");
-        assert!(!sum.agrees(), "a flash that matches neither is not a pass");
-        assert!(
-            sum.explain().contains("matches neither"),
-            "{}",
-            sum.explain()
-        );
+        assert!(!sum.agrees(), "a sum that matches nothing is not a pass");
+        assert!(sum.explain().contains("does not hold"), "{}", sum.explain());
     }
 
-    /// The two candidates have to actually differ, or the test above proves
+    /// The numbers an FT-70D gave on its first real flash: 460 KiB of
+    /// firmware whose bytes sum to 0x025097b2, answered with 0x0b17c7b2
+    #[test]
+    fn the_sum_a_real_ft70d_reported() {
+        let check = SumCheck {
+            reported: 0x0b17_c7b2,
+            block_sum: 0x0000_e54e,
+            byte_sum: 0x0250_97b2,
+            mat_sum: 0x0250_97b2u32.wrapping_add(((USER_MAT_LEN - 460 * BLOCK) as u32) * 0xff),
+        };
+        assert!(check.agrees());
+    }
+
+    /// A full size image leaves nothing erased, so the two plain sums meet
+    #[test]
+    fn a_full_size_image_sums_the_same_either_way() {
+        let mut device = Device::new();
+        let sum = flash(&mut device, &body(USER_MAT_LEN), |_| {}).expect("flashes");
+        assert!(sum.agrees());
+        assert_eq!(sum.byte_sum, sum.mat_sum);
+    }
+
+    #[test]
+    fn an_image_longer_than_the_user_mat_is_refused() {
+        let mut device = Device::new();
+        let err = flash(&mut device, &body(USER_MAT_LEN + 1), |_| {}).expect_err("too long");
+        assert!(err.to_string().contains("longer than"), "{err}");
+    }
+
+    /// The three sums have to actually differ, or the tests above prove
     /// nothing
     #[test]
-    fn the_two_candidate_sums_are_not_the_same_number() {
+    fn the_three_sums_are_different_numbers() {
         let mut device = Device::new();
         flash(&mut device, &body(5000), |_| {}).expect("flashes");
         assert_ne!(device.byte_sum(), device.block_sum());
+        assert_ne!(device.byte_sum(), device.mat_sum());
+        assert_ne!(device.mat_sum(), device.block_sum());
     }
 
     #[test]
