@@ -131,6 +131,10 @@ pub struct UsbDevice {
     /// Endpoints for the protocols that use bulk transfers
     bulk_out: u8,
     bulk_in: u8,
+    /// Bytes read from the in endpoint but not yet asked for. An IN transfer
+    /// has to be a whole number of max sized packets, while the protocols
+    /// above ask for as little as one byte at a time, so the rest is kept.
+    rx: Vec<u8>,
 }
 
 impl std::fmt::Debug for UsbDevice {
@@ -181,6 +185,7 @@ impl UsbDevice {
             timeout,
             bulk_out: 0x02,
             bulk_in: 0x81,
+            rx: Vec::new(),
         })
     }
 
@@ -291,6 +296,33 @@ impl UsbDevice {
         Ok(())
     }
 
+    /// Read one whole packet from the bulk in endpoint. An empty result means
+    /// the read timed out, which the protocols above treat as "no more data"
+    /// rather than as a failure.
+    fn read_packet_raw(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+        let address = self.bulk_in;
+        let interface = self
+            .interface
+            .as_mut()
+            .ok_or_else(|| Error::Port("claim an interface before bulk transfers".to_owned()))?;
+
+        let mut endpoint = interface
+            .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(address)
+            .map_err(|e| Error::Port(format!("no bulk in endpoint: {e}")))?;
+
+        let buffer = endpoint.allocate(BULK_PACKET);
+        endpoint.submit(buffer);
+
+        let Some(completion) = endpoint.wait_next_complete(timeout) else {
+            return Ok(Vec::new());
+        };
+        completion
+            .status
+            .map_err(|e| Error::Port(format!("bulk read failed: {e}")))?;
+
+        Ok(completion.buffer.into_vec())
+    }
+
     /// Set which endpoints [`ByteStream`] uses
     pub fn set_endpoints(&mut self, out: u8, in_: u8) {
         self.bulk_out = out;
@@ -398,6 +430,10 @@ impl crate::hid::HidTransport for UsbDevice {
 /// A radio in this family always answers with a packet this size
 const HID_PACKET: usize = 0x40;
 
+/// Max packet size of the bulk endpoints. The H8SX USB module is full speed,
+/// where the bulk maximum is 64 bytes.
+const BULK_PACKET: usize = 0x40;
+
 impl ByteStream for UsbDevice {
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
         let interface = self
@@ -421,33 +457,46 @@ impl ByteStream for UsbDevice {
     }
 
     fn read(&mut self, len: usize) -> Result<Vec<u8>> {
-        let interface = self
-            .interface
-            .as_mut()
-            .ok_or_else(|| Error::Port("claim an interface before bulk transfers".to_owned()))?;
+        // An IN transfer must ask for a whole number of max sized packets:
+        // the kernel rejects anything shorter with EINVAL, and the H8SX boot
+        // protocol reads a single byte at a time. So read whole packets, hand
+        // back what was asked for, and keep the rest for the next call.
+        while self.rx.len() < len {
+            let packet = self.read_packet_raw(self.timeout)?;
+            if packet.is_empty() {
+                // a read that times out is not an error here, the protocols
+                // above decide whether what arrived was enough
+                break;
+            }
+            self.rx.extend_from_slice(&packet);
+        }
 
-        let mut endpoint = interface
-            .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(self.bulk_in)
-            .map_err(|e| Error::Port(format!("no bulk in endpoint: {e}")))?;
-
-        let buffer = endpoint.allocate(len);
-        endpoint.submit(buffer);
-
-        let Some(completion) = endpoint.wait_next_complete(self.timeout) else {
-            // a read that times out is not an error here, the protocols above
-            // decide whether what arrived was enough
-            return Ok(Vec::new());
-        };
-        completion
-            .status
-            .map_err(|e| Error::Port(format!("bulk read failed: {e}")))?;
-
-        Ok(completion.buffer.into_vec())
+        let take = len.min(self.rx.len());
+        Ok(self.rx.drain(..take).collect())
     }
 
     fn flush_input(&mut self) -> Result<()> {
-        // there is no buffer of our own to clear: anything the device has not
-        // been asked for stays on the device
+        self.rx.clear();
+
+        // Drain whatever the device still has queued. identify() calls this
+        // first for exactly this reason: after a run that failed part way
+        // through, the leftovers are read as if they were the answer to the
+        // next command, and the protocol desynchronises from there. Observed
+        // on an FT-70D: a stale 0x80 made the inquiry look like it had failed
+        // and the length field of the following frame was read off by one.
+        //
+        // A short timeout, because the normal case is that there is nothing
+        // and we do not want to wait the full read timeout to find out. The
+        // cap is a backstop against a device that talks forever.
+        const DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+        const DRAIN_PACKETS: usize = 64;
+        if self.interface.is_some() {
+            for _ in 0..DRAIN_PACKETS {
+                if self.read_packet_raw(DRAIN_TIMEOUT)?.is_empty() {
+                    break;
+                }
+            }
+        }
         Ok(())
     }
 
