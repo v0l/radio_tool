@@ -40,6 +40,12 @@ use crate::{ByteStream, Error, Result};
 const BEGIN_INQUIRY: u8 = 0x55;
 /// Answer to [`BEGIN_INQUIRY`]
 const INQUIRY_OK: u8 = 0xe6;
+/// Answer to a [`BEGIN_INQUIRY`] that has already been made. Observed on an
+/// FT-70D: the first inquiry after power on answers [`INQUIRY_OK`], and every
+/// one after that answers this byte followed by an echo of the command. The
+/// device is in the state the inquiry was asking for, so this is not a
+/// failure, and the device inquiry that follows was seen to work normally.
+const INQUIRY_ALREADY: u8 = 0x80;
 /// Ask what device this is
 const DEVICE_INQUIRY: u8 = 0x20;
 /// Choose the device to program
@@ -156,6 +162,11 @@ pub fn identify<S: ByteStream>(stream: &mut S) -> Result<DeviceId> {
     let reply = stream.read_exact(1, "answer to the inquiry")?;
     match reply.first() {
         Some(&INQUIRY_OK) => {}
+        Some(&INQUIRY_ALREADY) => {
+            // consume the echoed command byte that comes with it, so the next
+            // frame is not read one byte out of step
+            let _ = stream.read(1)?;
+        }
         Some(other) => {
             return Err(Error::Unexpected {
                 what: "answer to the inquiry",
