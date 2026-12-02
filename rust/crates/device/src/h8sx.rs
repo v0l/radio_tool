@@ -433,6 +433,8 @@ mod tests {
         pub refuse_block: Option<usize>,
         /// Corrupt the checksum of the sum check reply
         pub corrupt_sum_frame: bool,
+        /// Follow 0x80 with the echo of a repeated inquiry
+        pub echo_repeat_inquiry: bool,
         blocks: usize,
         state: State,
     }
@@ -462,6 +464,7 @@ mod tests {
                 report: |d| d.mat_sum(),
                 refuse_block: None,
                 corrupt_sum_frame: false,
+                echo_repeat_inquiry: true,
                 blocks: 0,
                 state: State::Idle,
             }
@@ -497,6 +500,13 @@ mod tests {
                         self.inbox.remove(0);
                         self.outbox.push(INQUIRY_OK);
                         self.state = State::Inquired;
+                    }
+                    BEGIN_INQUIRY => {
+                        self.inbox.remove(0);
+                        self.outbox.push(0x80);
+                        if self.echo_repeat_inquiry {
+                            self.outbox.push(BEGIN_INQUIRY);
+                        }
                     }
                     DEVICE_INQUIRY => {
                         self.inbox.remove(0);
@@ -645,6 +655,33 @@ mod tests {
         let id = identify(&mut device).expect("identifies");
         assert_eq!(&id.code, b"3745");
         assert_eq!(id.name, "FT70");
+        assert_eq!(id.to_string(), "3745-FT70");
+    }
+
+    #[test]
+    fn a_repeated_inquiry_answered_with_0x80_still_identifies() {
+        let mut device = Device::new();
+        identify(&mut device).expect("first inquiry");
+        let id = identify(&mut device).expect("repeated inquiry");
+        assert_eq!(id.to_string(), "3745-FT70");
+        assert!(device.outbox.is_empty(), "{:02x?}", device.outbox);
+    }
+
+    #[test]
+    fn a_flash_after_an_earlier_identify_stays_in_step() {
+        let mut device = Device::new();
+        identify(&mut device).expect("first inquiry");
+        let data = body(3000);
+        flash(&mut device, &data, |_| {}).expect("flashes");
+        assert_eq!(&device.written[..data.len()], &data[..]);
+    }
+
+    #[test]
+    fn a_repeated_inquiry_without_its_echo_still_identifies() {
+        let mut device = Device::new();
+        device.echo_repeat_inquiry = false;
+        identify(&mut device).expect("first inquiry");
+        let id = identify(&mut device).expect("repeated inquiry");
         assert_eq!(id.to_string(), "3745-FT70");
     }
 
