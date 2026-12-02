@@ -775,6 +775,23 @@ mod tests {
         assert!(check.agrees());
     }
 
+    #[test]
+    fn a_flash_of_the_real_ft70d_image_size_agrees_with_what_it_reported() {
+        let len = 460 * BLOCK;
+        let target = 0x0250_97b2usize;
+        let (base, extra) = (target / len, target % len);
+        let data: Vec<u8> = (0..len)
+            .map(|i| (base + usize::from(i < extra)) as u8)
+            .collect();
+
+        let mut device = Device::new();
+        device.report = |_| 0x0b17_c7b2;
+        let sum = flash(&mut device, &data, |_| {}).expect("flashes");
+        assert_eq!(sum.byte_sum, 0x0250_97b2);
+        assert_eq!(sum.mat_sum, 0x0b17_c7b2);
+        assert!(sum.agrees(), "{}", sum.explain());
+    }
+
     /// A full size image leaves nothing erased, so the two plain sums meet
     #[test]
     fn a_full_size_image_sums_the_same_either_way() {
