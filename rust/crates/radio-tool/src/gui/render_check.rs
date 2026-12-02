@@ -13,10 +13,9 @@ pub struct Probe {
 
 pub fn distinct_colours(rgba: &[u8]) -> usize {
     let mut seen: Vec<[u8; 4]> = Vec::new();
-    for px in rgba.chunks_exact(4) {
-        let px = [px[0], px[1], px[2], px[3]];
-        if !seen.contains(&px) {
-            seen.push(px);
+    for px in rgba.as_chunks::<4>().0 {
+        if !seen.contains(px) {
+            seen.push(*px);
             if seen.len() > 8 {
                 break;
             }
@@ -163,7 +162,7 @@ pub fn render_probe(backends: wgpu::Backends) -> Result<Probe, String> {
         .map_err(|e| format!("map: {e}"))?;
     let mut rgba = Vec::with_capacity((row_bytes * SIZE) as usize);
     for row in mapped.chunks(padded as usize) {
-        rgba.extend_from_slice(&row[..row_bytes as usize]);
+        rgba.extend_from_slice(row.get(..row_bytes as usize).unwrap_or(row));
     }
     drop(mapped);
 
@@ -245,16 +244,15 @@ mod tests {
     #[test]
     fn two_colour_buffer_is_blank() {
         let mut px = vec![255u8; 64 * 4];
-        px[0] = 0;
+        px.splice(..1, [0]);
         assert!(is_blank(&px));
     }
 
     #[test]
     fn varied_buffer_is_not_blank() {
         let mut px = vec![255u8; 64 * 4];
-        px[0] = 0;
-        px[4] = 10;
-        px[5] = 20;
+        px.splice(..1, [0]);
+        px.splice(4..6, [10, 20]);
         assert!(!is_blank(&px));
     }
 
