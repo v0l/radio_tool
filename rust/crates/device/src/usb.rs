@@ -310,7 +310,7 @@ impl UsbDevice {
             .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(address)
             .map_err(|e| Error::Port(format!("no bulk in endpoint: {e}")))?;
 
-        let buffer = endpoint.allocate(BULK_PACKET);
+        let buffer = endpoint.allocate(endpoint.max_packet_size());
         endpoint.submit(buffer);
 
         let Some(completion) = endpoint.wait_next_complete(timeout) else {
@@ -429,10 +429,6 @@ impl crate::hid::HidTransport for UsbDevice {
 
 /// A radio in this family always answers with a packet this size
 const HID_PACKET: usize = 0x40;
-
-/// Max packet size of the bulk endpoints. The H8SX USB module is full speed,
-/// where the bulk maximum is 64 bytes.
-const BULK_PACKET: usize = 0x40;
 
 impl ByteStream for UsbDevice {
     fn write_all(&mut self, data: &[u8]) -> Result<()> {
