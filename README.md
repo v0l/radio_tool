@@ -74,7 +74,7 @@ Run against a real radio:
 | Baofeng DM-1701 | USB DFU | identify, firmware write, codeplug read and write, bootloader dump, clock, reboot all work |
 | Baofeng UV-5R Mini | Bluetooth | scan and codeplug read work |
 | Radioddity GD-77 | USB HID | detected in bootloader mode. Firmware write is untested |
-| Yaesu FT-70D | USB, H8SX boot mode | identify and firmware write work; the sum check is the byte sum of the whole 1 MiB user MAT |
+| Yaesu FT-70D | USB, H8SX boot mode | identify and firmware write work on one radio; the sum check is the byte sum of the whole 1 MiB user MAT |
 
 Tested against fakes only, never against a radio: codeplug write for the UV-17Pro family, the TYT HID protocol for SGL radios, YMODEM for the Ailunce HD1, and UV-5R codeplug read over a cable.
 
