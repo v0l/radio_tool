@@ -119,6 +119,63 @@ pub fn list() -> Result<Vec<Found>> {
         .collect())
 }
 
+trait BulkIn {
+    fn max_packet_size(&self) -> usize;
+    fn pending(&self) -> usize;
+    fn submit(&mut self, len: usize);
+    fn wait(&mut self, timeout: Duration) -> Option<Result<Vec<u8>>>;
+}
+
+impl BulkIn for nusb::Endpoint<nusb::transfer::Bulk, nusb::transfer::In> {
+    fn max_packet_size(&self) -> usize {
+        nusb::Endpoint::max_packet_size(self)
+    }
+
+    fn pending(&self) -> usize {
+        nusb::Endpoint::pending(self)
+    }
+
+    fn submit(&mut self, len: usize) {
+        let buffer = self.allocate(len);
+        nusb::Endpoint::submit(self, buffer);
+    }
+
+    fn wait(&mut self, timeout: Duration) -> Option<Result<Vec<u8>>> {
+        let completion = self.wait_next_complete(timeout)?;
+        Some(match completion.status {
+            Ok(()) => Ok(completion.buffer.into_vec()),
+            Err(e) => Err(Error::Port(format!("bulk read failed: {e}"))),
+        })
+    }
+}
+
+#[derive(Default)]
+struct BulkInCache {
+    endpoint: Option<Box<dyn BulkIn>>,
+}
+
+impl BulkInCache {
+    fn reset(&mut self) {
+        self.endpoint = None;
+    }
+
+    fn read(
+        &mut self,
+        open: impl FnOnce() -> Result<Box<dyn BulkIn>>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let endpoint = match &mut self.endpoint {
+            Some(endpoint) => endpoint,
+            slot => slot.insert(open()?),
+        };
+        if endpoint.pending() == 0 {
+            let len = endpoint.max_packet_size();
+            endpoint.submit(len);
+        }
+        Ok(endpoint.wait(timeout).transpose()?.unwrap_or_default())
+    }
+}
+
 /// An open USB device.
 ///
 /// This holds no protocol knowledge. It answers control transfers for
@@ -131,6 +188,7 @@ pub struct UsbDevice {
     /// Endpoints for the protocols that use bulk transfers
     bulk_out: u8,
     bulk_in: u8,
+    bulk_in_cache: BulkInCache,
     /// Bytes read from the in endpoint but not yet asked for. An IN transfer
     /// has to be a whole number of max sized packets, while the protocols
     /// above ask for as little as one byte at a time, so the rest is kept.
@@ -185,6 +243,7 @@ impl UsbDevice {
             timeout,
             bulk_out: 0x02,
             bulk_in: 0x81,
+            bulk_in_cache: BulkInCache::default(),
             rx: Vec::new(),
         })
     }
@@ -196,6 +255,7 @@ impl UsbDevice {
             .detach_and_claim_interface(number)
             .wait()
             .map_err(|e| Error::Port(format!("cannot claim interface {number}: {e}")))?;
+        self.bulk_in_cache.reset();
         self.interface = Some(interface);
         Ok(())
     }
@@ -208,6 +268,7 @@ impl UsbDevice {
             .claim_interface(number)
             .wait()
             .map_err(|e| Error::Port(format!("cannot claim interface {number}: {e}")))?;
+        self.bulk_in_cache.reset();
         self.interface = Some(interface);
         Ok(())
     }
@@ -270,6 +331,7 @@ impl UsbDevice {
                 ))
             })?;
 
+        self.bulk_in_cache.reset();
         self.interface = Some(interface);
         self.bulk_out = 0x02;
         self.bulk_in = 0x81;
@@ -292,6 +354,7 @@ impl UsbDevice {
             .set_alt_setting(alt)
             .wait()
             .map_err(|e| Error::Port(format!("cannot select alternate setting {alt}: {e}")))?;
+        self.bulk_in_cache.reset();
         self.interface = Some(handle);
         Ok(())
     }
@@ -306,26 +369,23 @@ impl UsbDevice {
             .as_mut()
             .ok_or_else(|| Error::Port("claim an interface before bulk transfers".to_owned()))?;
 
-        let mut endpoint = interface
-            .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(address)
-            .map_err(|e| Error::Port(format!("no bulk in endpoint: {e}")))?;
-
-        let buffer = endpoint.allocate(endpoint.max_packet_size());
-        endpoint.submit(buffer);
-
-        let Some(completion) = endpoint.wait_next_complete(timeout) else {
-            return Ok(Vec::new());
-        };
-        completion
-            .status
-            .map_err(|e| Error::Port(format!("bulk read failed: {e}")))?;
-
-        Ok(completion.buffer.into_vec())
+        self.bulk_in_cache.read(
+            || {
+                let endpoint = interface
+                    .endpoint::<nusb::transfer::Bulk, nusb::transfer::In>(address)
+                    .map_err(|e| Error::Port(format!("no bulk in endpoint: {e}")))?;
+                Ok(Box::new(endpoint) as Box<dyn BulkIn>)
+            },
+            timeout,
+        )
     }
 
     /// Set which endpoints [`ByteStream`] uses
     pub fn set_endpoints(&mut self, out: u8, in_: u8) {
         self.bulk_out = out;
+        if self.bulk_in != in_ {
+            self.bulk_in_cache.reset();
+        }
         self.bulk_in = in_;
     }
 }
@@ -563,5 +623,116 @@ mod tests {
             st.description.contains("DFU mode"),
             "the description should say what mode was seen, not claim a model"
         );
+    }
+
+    type Live = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
+
+    struct FakeEndpoint {
+        script: std::collections::VecDeque<Option<Vec<u8>>>,
+        pending: usize,
+        max_packet: usize,
+        id: u8,
+        live: Live,
+        submitted: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    }
+
+    impl Drop for FakeEndpoint {
+        fn drop(&mut self) {
+            self.live.borrow_mut().retain(|id| *id != self.id);
+        }
+    }
+
+    impl BulkIn for FakeEndpoint {
+        fn max_packet_size(&self) -> usize {
+            self.max_packet
+        }
+        fn pending(&self) -> usize {
+            self.pending
+        }
+        fn submit(&mut self, len: usize) {
+            self.submitted.borrow_mut().push(len);
+            self.pending += 1;
+        }
+        fn wait(&mut self, _timeout: Duration) -> Option<Result<Vec<u8>>> {
+            let next = self.script.pop_front().flatten()?;
+            self.pending -= 1;
+            Some(Ok(next))
+        }
+    }
+
+    fn open_fake(
+        live: &Live,
+        id: u8,
+        script: Vec<Option<Vec<u8>>>,
+        max_packet: usize,
+        submitted: &std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+    ) -> Result<Box<dyn BulkIn>> {
+        if live.borrow().contains(&id) {
+            return Err(Error::Port(
+                "no bulk in endpoint: endpoint already in use".to_owned(),
+            ));
+        }
+        live.borrow_mut().push(id);
+        Ok(Box::new(FakeEndpoint {
+            script: script.into(),
+            pending: 0,
+            max_packet,
+            id,
+            live: live.clone(),
+            submitted: submitted.clone(),
+        }))
+    }
+
+    #[test]
+    fn a_read_after_a_timeout_returns_the_late_data_on_the_same_endpoint() {
+        let live = Live::default();
+        let sub = Default::default();
+        let mut cache = BulkInCache::default();
+        let script = vec![None, Some(vec![1, 2, 3])];
+        let t = Duration::from_millis(1);
+        let first = cache
+            .read(|| open_fake(&live, 0x81, script, 64, &sub), t)
+            .unwrap();
+        assert!(first.is_empty());
+        let second = cache
+            .read(|| open_fake(&live, 0x81, vec![], 64, &sub), t)
+            .unwrap();
+        assert_eq!(second, vec![1, 2, 3]);
+        assert_eq!(sub.borrow().len(), 1);
+    }
+
+    #[test]
+    fn changing_the_address_drops_the_cached_endpoint() {
+        let live = Live::default();
+        let sub = Default::default();
+        let mut cache = BulkInCache::default();
+        let t = Duration::from_millis(1);
+        cache
+            .read(|| open_fake(&live, 0x81, vec![Some(vec![1])], 64, &sub), t)
+            .unwrap();
+        assert_eq!(*live.borrow(), vec![0x81]);
+        cache.reset();
+        assert!(live.borrow().is_empty());
+        let data = cache
+            .read(|| open_fake(&live, 0x82, vec![Some(vec![9])], 64, &sub), t)
+            .unwrap();
+        assert_eq!(data, vec![9]);
+        assert_eq!(*live.borrow(), vec![0x82]);
+    }
+
+    #[test]
+    fn a_normal_read_returns_exactly_the_packet_sized_from_max_packet_size() {
+        let live = Live::default();
+        let sub = std::rc::Rc::default();
+        let mut cache = BulkInCache::default();
+        let packet: Vec<u8> = (0..16).collect();
+        let data = cache
+            .read(
+                || open_fake(&live, 0x81, vec![Some(packet.clone())], 16, &sub),
+                Duration::from_millis(1),
+            )
+            .unwrap();
+        assert_eq!(data, packet);
+        assert_eq!(*sub.borrow(), vec![16]);
     }
 }
