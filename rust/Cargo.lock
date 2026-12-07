@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "codeplug"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "thiserror 2.0.20",
 ]
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "device"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "btleplug",
  "futures",
@@ -1269,7 +1269,7 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 
 [[package]]
 name = "firmware"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "thiserror 2.0.20",
 ]
