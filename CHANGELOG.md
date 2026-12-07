@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-07
+
 - Yaesu FT-70D: flashed on a real radio for the first time. USB bulk reads ask for whole packets and keep the rest, so the kernel no longer refuses one byte reads with EINVAL; stale input is drained before talking; a repeated inquiry, answered with 0x80, is accepted.
 - The H8SX sum check compares against the byte sum of the whole 1 MiB user MAT, erased bytes included, which is what the radio reports. A flash shorter than 1 MiB no longer ends with a false "error during user MAT sum check".
 
