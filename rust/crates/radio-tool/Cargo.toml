@@ -47,3 +47,19 @@ winresource = "0.1"
 
 [lints]
 workspace = true
+
+[package.metadata.deb]
+name = "radio-tool"
+section = "hamradio"
+priority = "optional"
+depends = "$auto"
+maintainer = "v0l <radio_tool@v0l.io>"
+extended-description = "Read, write and inspect amateur radio firmware and codeplug files."
+assets = [
+    ["target/release/radio_tool", "usr/bin/", "755"],
+    ["target/release/radio_tool-ui", "usr/bin/", "755"],
+    ["../../../LICENSE", "usr/share/doc/radio-tool/", "644"],
+    ["../../udev/99-radio-tool.rules", "usr/lib/udev/rules.d/", "644"],
+    ["../../../packaging/linux/radio_tool.desktop", "usr/share/applications/", "644"],
+    ["assets/icon-256.png", "usr/share/icons/hicolor/256x256/apps/radio_tool.png", "644"],
+]
