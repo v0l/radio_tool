@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-30
+
+- Linux releases now include .deb packages for x86_64 and aarch64, with the udev rules and a desktop entry.
+- Releases are published to the apt repository as `radio-tool` and to the AUR as `radio-tool-bin`.
+
 ## [0.6.1] - 2026-12-07
 
 - Yaesu FT-70D: flashed on a real radio for the first time. USB bulk reads ask for whole packets and keep the rest, so the kernel no longer refuses one byte reads with EINVAL; stale input is drained before talking; a repeated inquiry, answered with 0x80, is accepted.
